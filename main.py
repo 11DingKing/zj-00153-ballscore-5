@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.database import engine, Base
-from app.routers import delegations, judges, categories, dimensions, teams, scores, rankings
+from app.routers import delegations, judges, categories, dimensions, teams, scores, rankings, appeals
 
 Base.metadata.create_all(bind=engine)
 
@@ -24,6 +24,7 @@ app.include_router(dimensions.router, prefix=settings.API_V1_PREFIX)
 app.include_router(teams.router, prefix=settings.API_V1_PREFIX)
 app.include_router(scores.router, prefix=settings.API_V1_PREFIX)
 app.include_router(rankings.router, prefix=settings.API_V1_PREFIX)
+app.include_router(appeals.router, prefix=settings.API_V1_PREFIX)
 
 
 @app.get("/")

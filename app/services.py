@@ -1,9 +1,11 @@
 import json
 import statistics
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app import models, schemas
+from app.config import settings
 
 
 class ConflictOfInterestError(Exception):
@@ -19,6 +21,18 @@ class InvalidScoreError(Exception):
 
 
 class NotChiefJudgeError(Exception):
+    pass
+
+
+class AppealWindowClosedError(Exception):
+    pass
+
+
+class AppealNotFoundError(Exception):
+    pass
+
+
+class InvalidAppealError(Exception):
     pass
 
 
@@ -190,14 +204,13 @@ def flag_outlier_scores(db: Session, team_id: int) -> None:
 
 
 def _remove_highest_lowest(values: List[float]) -> List[float]:
-    if len(values) < 3:
-        return list(values)
+    if len(values) <= 3:
+        return values
     sorted_vals = sorted(values)
-    trimmed = sorted_vals[1:-1]
-    return trimmed if trimmed else list(values)
+    return sorted_vals[1:-1]
 
 
-def calculate_team_final_score(db: Session, team_id: int) -> Optional[models.FinalScore]:
+def calculate_team_final_score(db: Session, team_id: int, force: bool = False) -> Optional[models.FinalScore]:
     team = db.query(models.Team).filter(models.Team.id == team_id).first()
     if not team:
         return None
@@ -261,7 +274,7 @@ def calculate_team_final_score(db: Session, team_id: int) -> Optional[models.Fin
     }
 
     if existing:
-        if existing.is_locked:
+        if existing.is_locked and not force:
             return existing
         for k, v in data.items():
             setattr(existing, k, v)
@@ -344,10 +357,11 @@ def publish_final_score(
     if not final.is_confirmed:
         raise InvalidScoreError("成绩尚未经裁判长确认，无法发布")
 
-    from datetime import datetime
+    now = datetime.now()
     final.is_published = True
     final.is_locked = True
-    final.published_at = datetime.now()
+    final.published_at = now
+    final.appeal_window_end = now + timedelta(hours=settings.APPEAL_WINDOW_HOURS)
     db.commit()
     db.refresh(final)
 
@@ -406,6 +420,7 @@ def review_score_record(
     reviewer_id: int,
     new_score: Optional[float] = None,
     review_note: Optional[str] = None,
+    force: bool = False,
 ) -> models.ScoreRecord:
     reviewer = db.query(models.Judge).filter(models.Judge.id == reviewer_id).first()
     if not reviewer or not reviewer.is_chief:
@@ -417,7 +432,7 @@ def review_score_record(
     if not record:
         raise InvalidScoreError("打分记录不存在")
 
-    if check_score_locked(db, record.team_id):
+    if not force and check_score_locked(db, record.team_id):
         raise ScoreLockedError("该组合成绩已发布锁定，无法复核修改")
 
     original_score = record.score
@@ -455,7 +470,7 @@ def review_score_record(
     db.commit()
 
     flag_outlier_scores(db, record.team_id)
-    calculate_team_final_score(db, record.team_id)
+    calculate_team_final_score(db, record.team_id, force=force)
 
     return record
 
@@ -475,8 +490,8 @@ def get_statistics(db: Session) -> schemas.StatisticsResponse:
                 scores.append(fs.total_score)
         if scores:
             category_distribution[cat.name] = {
-                "min": min(scores),
-                "max": max(scores),
+                "min": round(min(scores), 4),
+                "max": round(max(scores), 4),
                 "avg": round(statistics.mean(scores), 4),
                 "count": len(scores),
             }
@@ -512,8 +527,435 @@ def get_statistics(db: Session) -> schemas.StatisticsResponse:
         models.ReviewRecord.is_modified == True
     ).count()
 
+    appeal_total_count = db.query(models.Appeal).count()
+    appeal_pending_count = db.query(models.Appeal).filter(
+        models.Appeal.status.in_([models.AppealStatus.PENDING, models.AppealStatus.UNDER_REVIEW])
+    ).count()
+    appeal_modified_count = db.query(models.Appeal).filter(
+        models.Appeal.status == models.AppealStatus.MODIFIED
+    ).count()
+    appeal_rejected_count = db.query(models.Appeal).filter(
+        models.Appeal.status == models.AppealStatus.REJECTED
+    ).count()
+    appeal_upheld_count = db.query(models.Appeal).filter(
+        models.Appeal.status == models.AppealStatus.UPHELD
+    ).count()
+
+    resolved_count = appeal_modified_count + appeal_rejected_count + appeal_upheld_count
+    appeal_overturn_rate = round(appeal_modified_count / resolved_count, 4) if resolved_count > 0 else 0.0
+
+    modified_appeals = db.query(models.Appeal).filter(
+        models.Appeal.status == models.AppealStatus.MODIFIED,
+        models.Appeal.rank_change.isnot(None)
+    ).all()
+    rank_changes = [abs(a.rank_change) for a in modified_appeals if a.rank_change is not None]
+    max_rank_change = max(rank_changes) if rank_changes else None
+    avg_rank_change = round(statistics.mean(rank_changes), 4) if rank_changes else None
+
     return schemas.StatisticsResponse(
         category_distribution=category_distribution,
         judge_dispersion=judge_dispersion,
         review_modification_count=review_modification_count,
+        appeal_total_count=appeal_total_count,
+        appeal_pending_count=appeal_pending_count,
+        appeal_modified_count=appeal_modified_count,
+        appeal_rejected_count=appeal_rejected_count,
+        appeal_upheld_count=appeal_upheld_count,
+        appeal_overturn_rate=appeal_overturn_rate,
+        max_rank_change=max_rank_change,
+        avg_rank_change=avg_rank_change,
     )
+
+
+def is_appeal_window_open(db: Session, team_id: int) -> bool:
+    final = db.query(models.FinalScore).filter(
+        models.FinalScore.team_id == team_id
+    ).first()
+    if not final or not final.is_published or not final.appeal_window_end:
+        return False
+    return datetime.now() < final.appeal_window_end
+
+
+def create_appeal(
+    db: Session, appeal_in: schemas.AppealCreate
+) -> models.Appeal:
+    final = db.query(models.FinalScore).filter(
+        models.FinalScore.id == appeal_in.final_score_id,
+        models.FinalScore.team_id == appeal_in.team_id,
+    ).first()
+    if not final:
+        raise AppealNotFoundError("最终成绩不存在")
+    if not final.is_published:
+        raise InvalidAppealError("成绩尚未发布，无法申诉")
+
+    if not is_appeal_window_open(db, appeal_in.team_id):
+        raise AppealWindowClosedError("申诉窗口期已关闭")
+
+    delegation = db.query(models.Delegation).filter(
+        models.Delegation.id == appeal_in.appealing_delegation_id
+    ).first()
+    if not delegation:
+        raise InvalidAppealError("代表队不存在")
+
+    dimension = db.query(models.ScoreDimension).filter(
+        models.ScoreDimension.id == appeal_in.dimension_id
+    ).first()
+    if not dimension:
+        raise InvalidAppealError("评分维度不存在")
+
+    if not appeal_in.reason or len(appeal_in.reason.strip()) < 10:
+        raise InvalidAppealError("申诉理由至少需要10个字符")
+
+    appeal = models.Appeal(**appeal_in.model_dump())
+    db.add(appeal)
+    db.commit()
+    db.refresh(appeal)
+
+    if not final.is_under_review:
+        final.is_under_review = True
+        db.commit()
+
+    _create_notification(
+        db,
+        recipient_type="judge",
+        recipient_id=0,
+        type="appeal_submitted",
+        title="新申诉待处理",
+        content=f"代表队【{delegation.name}】对组合【{final.team.name}】的【{dimension.name}】维度成绩提出申诉，请及时处理。",
+        related_appeal_id=appeal.id,
+        broadcast_to_chiefs=True,
+    )
+
+    return appeal
+
+
+def list_appeals(
+    db: Session,
+    status: Optional[str] = None,
+    team_id: Optional[int] = None,
+    delegation_id: Optional[int] = None,
+) -> List[models.Appeal]:
+    query = db.query(models.Appeal)
+    if status:
+        query = query.filter(models.Appeal.status == status)
+    if team_id:
+        query = query.filter(models.Appeal.team_id == team_id)
+    if delegation_id:
+        query = query.filter(models.Appeal.appealing_delegation_id == delegation_id)
+    return query.order_by(models.Appeal.submitted_at.desc()).all()
+
+
+def get_appeal_detail(db: Session, appeal_id: int) -> Optional[models.Appeal]:
+    return db.query(models.Appeal).filter(models.Appeal.id == appeal_id).first()
+
+
+def start_appeal_review(
+    db: Session, appeal_id: int, chief_judge_id: int
+) -> models.Appeal:
+    chief = db.query(models.Judge).filter(models.Judge.id == chief_judge_id).first()
+    if not chief or not chief.is_chief:
+        raise NotChiefJudgeError("只有裁判长可以启动复议")
+
+    appeal = db.query(models.Appeal).filter(models.Appeal.id == appeal_id).first()
+    if not appeal:
+        raise AppealNotFoundError("申诉不存在")
+    if appeal.status != models.AppealStatus.PENDING:
+        raise InvalidAppealError(f"当前申诉状态为 {appeal.status}，无法启动复议")
+
+    appeal.status = models.AppealStatus.UNDER_REVIEW
+    appeal.reviewed_at = datetime.now()
+    db.commit()
+    db.refresh(appeal)
+    return appeal
+
+
+def resolve_appeal(
+    db: Session,
+    appeal_id: int,
+    chief_judge_id: int,
+    resolution: str,
+    score_adjustments: Optional[List[Dict[str, float]]] = None,
+) -> models.Appeal:
+    chief = db.query(models.Judge).filter(models.Judge.id == chief_judge_id).first()
+    if not chief or not chief.is_chief:
+        raise NotChiefJudgeError("只有裁判长可以处理申诉")
+
+    appeal = db.query(models.Appeal).filter(models.Appeal.id == appeal_id).first()
+    if not appeal:
+        raise AppealNotFoundError("申诉不存在")
+    if appeal.status not in [models.AppealStatus.PENDING, models.AppealStatus.UNDER_REVIEW]:
+        raise InvalidAppealError(f"当前申诉状态为 {appeal.status}，无法处理")
+
+    if not resolution or len(resolution.strip()) < 5:
+        raise InvalidAppealError("复议结论说明至少需要5个字符")
+
+    score_adjustments = score_adjustments or []
+    has_modifications = len(score_adjustments) > 0
+
+    final_score = appeal.final_score
+    team = appeal.team
+    category_id = team.category_id
+
+    old_rank = final_score.rank
+    old_rankings = _get_category_rankings_map(db, category_id)
+
+    for adj in score_adjustments:
+        score_record_id = int(adj.get("score_record_id", 0))
+        new_score = float(adj.get("new_score", 0))
+        record = db.query(models.ScoreRecord).filter(
+            models.ScoreRecord.id == score_record_id,
+            models.ScoreRecord.team_id == appeal.team_id,
+            models.ScoreRecord.dimension_id == appeal.dimension_id,
+        ).first()
+        if record:
+            original_score = record.score
+            is_modified = new_score != original_score
+
+            if record.original_score is None:
+                record.original_score = original_score
+            record.score = new_score
+            record.reviewed = True
+            record.is_flagged = False
+
+            appeal_review = models.AppealReview(
+                appeal_id=appeal.id,
+                score_record_id=score_record_id,
+                reviewer_id=chief_judge_id,
+                original_score=original_score,
+                new_score=new_score if is_modified else None,
+                is_modified=is_modified,
+                review_note=resolution,
+            )
+            db.add(appeal_review)
+
+    if has_modifications:
+        flag_outlier_scores(db, appeal.team_id)
+        calculate_team_final_score(db, appeal.team_id, force=True)
+
+        final_score.previous_rank = old_rank
+        _update_category_rankings(db, category_id)
+
+        db.refresh(final_score)
+        new_rank = final_score.rank
+        rank_change = (old_rank - new_rank) if old_rank and new_rank else None
+        appeal.rank_change = rank_change
+
+        new_rankings = _get_category_rankings_map(db, category_id)
+        changed_team_ids = _get_rank_changed_teams(old_rankings, new_rankings)
+        appeal.rank_changed_teams = json.dumps(changed_team_ids, ensure_ascii=False)
+
+        appeal.status = models.AppealStatus.MODIFIED
+
+        _notify_rank_changes(db, appeal, old_rankings, new_rankings, changed_team_ids)
+    else:
+        appeal.status = models.AppealStatus.UPHELD
+
+    appeal.resolution = resolution
+    appeal.resolved_at = datetime.now()
+    db.commit()
+    db.refresh(appeal)
+
+    final_score.is_under_review = db.query(models.Appeal).filter(
+        models.Appeal.final_score_id == final_score.id,
+        models.Appeal.status.in_([models.AppealStatus.PENDING, models.AppealStatus.UNDER_REVIEW])
+    ).count() > 0
+    db.commit()
+
+    _create_notification(
+        db,
+        recipient_type="delegation",
+        recipient_id=appeal.appealing_delegation_id,
+        type="appeal_resolved",
+        title="申诉处理结果通知",
+        content=f"您针对组合【{team.name}】【{appeal.dimension.name}】维度的申诉已处理。结论：{resolution}",
+        related_appeal_id=appeal.id,
+    )
+
+    return appeal
+
+
+def reject_appeal(
+    db: Session, appeal_id: int, chief_judge_id: int, reason: str
+) -> models.Appeal:
+    chief = db.query(models.Judge).filter(models.Judge.id == chief_judge_id).first()
+    if not chief or not chief.is_chief:
+        raise NotChiefJudgeError("只有裁判长可以驳回申诉")
+
+    appeal = db.query(models.Appeal).filter(models.Appeal.id == appeal_id).first()
+    if not appeal:
+        raise AppealNotFoundError("申诉不存在")
+    if appeal.status not in [models.AppealStatus.PENDING, models.AppealStatus.UNDER_REVIEW]:
+        raise InvalidAppealError(f"当前申诉状态为 {appeal.status}，无法驳回")
+
+    appeal.status = models.AppealStatus.REJECTED
+    appeal.resolution = reason
+    appeal.resolved_at = datetime.now()
+    db.commit()
+    db.refresh(appeal)
+
+    final_score = appeal.final_score
+    final_score.is_under_review = db.query(models.Appeal).filter(
+        models.Appeal.final_score_id == final_score.id,
+        models.Appeal.status.in_([models.AppealStatus.PENDING, models.AppealStatus.UNDER_REVIEW])
+    ).count() > 0
+    db.commit()
+
+    _create_notification(
+        db,
+        recipient_type="delegation",
+        recipient_id=appeal.appealing_delegation_id,
+        type="appeal_resolved",
+        title="申诉处理结果通知",
+        content=f"您针对组合【{appeal.team.name}】【{appeal.dimension.name}】维度的申诉已被驳回。理由：{reason}",
+        related_appeal_id=appeal.id,
+    )
+
+    return appeal
+
+
+def close_expired_appeals(db: Session) -> int:
+    now = datetime.now()
+    expired_finals = db.query(models.FinalScore).filter(
+        models.FinalScore.is_published == True,
+        models.FinalScore.appeal_window_end.isnot(None),
+        models.FinalScore.appeal_window_end < now,
+    ).all()
+
+    closed_count = 0
+    for final in expired_finals:
+        pending_appeals = db.query(models.Appeal).filter(
+            models.Appeal.final_score_id == final.id,
+            models.Appeal.status == models.AppealStatus.PENDING,
+        ).all()
+        for appeal in pending_appeals:
+            appeal.status = models.AppealStatus.EXPIRED
+            appeal.resolved_at = now
+            appeal.resolution = "申诉窗口期已过，自动关闭"
+            closed_count += 1
+
+        final.is_under_review = db.query(models.Appeal).filter(
+            models.Appeal.final_score_id == final.id,
+            models.Appeal.status.in_([models.AppealStatus.PENDING, models.AppealStatus.UNDER_REVIEW])
+        ).count() > 0
+
+    db.commit()
+    return closed_count
+
+
+def _get_category_rankings_map(db: Session, category_id: int) -> Dict[int, int]:
+    teams = db.query(models.Team).filter(models.Team.category_id == category_id).all()
+    rankings = {}
+    for team in teams:
+        fs = db.query(models.FinalScore).filter(
+            models.FinalScore.team_id == team.id,
+            models.FinalScore.is_published == True,
+        ).first()
+        if fs and fs.rank:
+            rankings[team.id] = fs.rank
+    return rankings
+
+
+def _get_rank_changed_teams(
+    old_rankings: Dict[int, int], new_rankings: Dict[int, int]
+) -> List[int]:
+    changed = []
+    all_team_ids = set(old_rankings.keys()) | set(new_rankings.keys())
+    for tid in all_team_ids:
+        old_r = old_rankings.get(tid)
+        new_r = new_rankings.get(tid)
+        if old_r != new_r:
+            changed.append(tid)
+    return changed
+
+
+def _notify_rank_changes(
+    db: Session,
+    appeal: models.Appeal,
+    old_rankings: Dict[int, int],
+    new_rankings: Dict[int, int],
+    changed_team_ids: List[int],
+) -> None:
+    for team_id in changed_team_ids:
+        team = db.query(models.Team).filter(models.Team.id == team_id).first()
+        if not team:
+            continue
+        old_r = old_rankings.get(team_id)
+        new_r = new_rankings.get(team_id)
+        change_desc = ""
+        if old_r and new_r:
+            if old_r > new_r:
+                change_desc = f"名次从第{old_r}名上升至第{new_r}名"
+            else:
+                change_desc = f"名次从第{old_r}名下降至第{new_r}名"
+        elif new_r:
+            change_desc = f"获得第{new_r}名"
+
+        _create_notification(
+            db,
+            recipient_type="delegation",
+            recipient_id=team.delegation_id,
+            type="rank_changed",
+            title="成绩排名变动通知",
+            content=f"因申诉复议结果，组合【{team.name}】的{change_desc}。",
+            related_appeal_id=appeal.id,
+        )
+
+
+def _create_notification(
+    db: Session,
+    recipient_type: str,
+    recipient_id: int,
+    type: str,
+    title: str,
+    content: str,
+    related_appeal_id: Optional[int] = None,
+    broadcast_to_chiefs: bool = False,
+) -> None:
+    if broadcast_to_chiefs:
+        chiefs = db.query(models.Judge).filter(models.Judge.is_chief == True).all()
+        for chief in chiefs:
+            notif = models.Notification(
+                recipient_type="judge",
+                recipient_id=chief.id,
+                type=type,
+                title=title,
+                content=content,
+                related_appeal_id=related_appeal_id,
+            )
+            db.add(notif)
+    else:
+        notif = models.Notification(
+            recipient_type=recipient_type,
+            recipient_id=recipient_id,
+            type=type,
+            title=title,
+            content=content,
+            related_appeal_id=related_appeal_id,
+        )
+        db.add(notif)
+    db.commit()
+
+
+def list_notifications(
+    db: Session,
+    recipient_type: Optional[str] = None,
+    recipient_id: Optional[int] = None,
+    is_read: Optional[bool] = None,
+) -> List[models.Notification]:
+    query = db.query(models.Notification)
+    if recipient_type:
+        query = query.filter(models.Notification.recipient_type == recipient_type)
+    if recipient_id is not None:
+        query = query.filter(models.Notification.recipient_id == recipient_id)
+    if is_read is not None:
+        query = query.filter(models.Notification.is_read == is_read)
+    return query.order_by(models.Notification.created_at.desc()).all()
+
+
+def mark_notification_read(db: Session, notification_id: int) -> Optional[models.Notification]:
+    notif = db.query(models.Notification).filter(models.Notification.id == notification_id).first()
+    if notif:
+        notif.is_read = True
+        db.commit()
+        db.refresh(notif)
+    return notif

@@ -71,13 +71,22 @@ def review_score(
 def update_score(
     score_id: int,
     update_in: schemas.ScoreRecordUpdate,
+    judge_id: int,
     db: Session = Depends(get_db),
 ):
     record = db.query(models.ScoreRecord).filter(models.ScoreRecord.id == score_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="打分记录不存在")
-    if services.check_conflict_of_interest(db, record.judge_id, record.team_id):
-        raise HTTPException(status_code=403, detail="评委不能修改自己所在代表队的组合打分")
+
+    if record.judge_id != judge_id:
+        raise HTTPException(status_code=403, detail="只能修改本人的打分记录")
+
+    try:
+        if services.check_conflict_of_interest(db, judge_id, record.team_id):
+            raise services.ConflictOfInterestError("评委不能给自己所在代表队的组合打分")
+    except services.ConflictOfInterestError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+
     if services.check_score_locked(db, record.team_id):
         raise HTTPException(status_code=400, detail="成绩已锁定，无法修改")
 

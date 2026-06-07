@@ -96,13 +96,17 @@ class FinalScore(Base):
     is_confirmed = Column(Boolean, default=False, comment="裁判长是否确认")
     is_published = Column(Boolean, default=False, comment="是否已发布")
     is_locked = Column(Boolean, default=False, comment="是否已锁定（发布后锁定）")
+    is_under_review = Column(Boolean, default=False, comment="是否复议中")
     rank = Column(Integer, nullable=True, comment="排名")
+    previous_rank = Column(Integer, nullable=True, comment="复议前排名")
     confirmed_at = Column(DateTime(timezone=True), nullable=True)
     published_at = Column(DateTime(timezone=True), nullable=True)
+    appeal_window_end = Column(DateTime(timezone=True), nullable=True, comment="申诉窗口期截止时间")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
     team = relationship("Team", back_populates="final_score")
+    appeals = relationship("Appeal", back_populates="final_score")
 
 
 class ReviewRecord(Base):
@@ -119,3 +123,71 @@ class ReviewRecord(Base):
 
     score_record = relationship("ScoreRecord")
     reviewer = relationship("Judge", foreign_keys=[reviewer_id])
+
+
+class AppealStatus:
+    PENDING = "pending"
+    UNDER_REVIEW = "under_review"
+    UPHELD = "upheld"
+    MODIFIED = "modified"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    CLOSED = "closed"
+
+
+class Appeal(Base):
+    __tablename__ = "appeals"
+
+    id = Column(Integer, primary_key=True, index=True)
+    final_score_id = Column(Integer, ForeignKey("final_scores.id"), nullable=False, comment="最终成绩ID")
+    team_id = Column(Integer, ForeignKey("teams.id"), nullable=False, comment="被申诉的参赛组合ID")
+    appealing_delegation_id = Column(Integer, ForeignKey("delegations.id"), nullable=False, comment="提出申诉的代表队ID")
+    dimension_id = Column(Integer, ForeignKey("score_dimensions.id"), nullable=False, comment="申诉质疑的评分维度ID")
+    reason = Column(Text, nullable=False, comment="申诉理由")
+    status = Column(String(20), default=AppealStatus.PENDING, comment="申诉状态")
+    submitted_at = Column(DateTime(timezone=True), server_default=func.now(), comment="申诉提交时间")
+    reviewed_at = Column(DateTime(timezone=True), nullable=True, comment="复议开始时间")
+    resolved_at = Column(DateTime(timezone=True), nullable=True, comment="复议完成时间")
+    resolution = Column(Text, nullable=True, comment="复议结论说明")
+    rank_change = Column(Integer, nullable=True, comment="名次变动幅度（正数为上升，负数为下降）")
+    rank_changed_teams = Column(Text, nullable=True, comment="受名次变动影响的组合ID列表（JSON）")
+
+    final_score = relationship("FinalScore", back_populates="appeals")
+    team = relationship("Team", foreign_keys=[team_id])
+    appealing_delegation = relationship("Delegation", foreign_keys=[appealing_delegation_id])
+    dimension = relationship("ScoreDimension")
+    reviews = relationship("AppealReview", back_populates="appeal")
+
+
+class AppealReview(Base):
+    __tablename__ = "appeal_reviews"
+
+    id = Column(Integer, primary_key=True, index=True)
+    appeal_id = Column(Integer, ForeignKey("appeals.id"), nullable=False, comment="申诉ID")
+    score_record_id = Column(Integer, ForeignKey("score_records.id"), nullable=False, comment="被复议的打分记录ID")
+    reviewer_id = Column(Integer, ForeignKey("judges.id"), nullable=False, comment="复议人ID（裁判长或相关评委）")
+    original_score = Column(Float, nullable=False, comment="原始分数")
+    new_score = Column(Float, nullable=True, comment="复议后分数")
+    is_modified = Column(Boolean, default=False, comment="是否改判")
+    review_note = Column(Text, nullable=True, comment="复议说明")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    appeal = relationship("Appeal", back_populates="reviews")
+    score_record = relationship("ScoreRecord")
+    reviewer = relationship("Judge")
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    recipient_type = Column(String(20), nullable=False, comment="接收者类型：delegation/judge")
+    recipient_id = Column(Integer, nullable=False, comment="接收者ID")
+    type = Column(String(50), nullable=False, comment="通知类型：appeal_submitted/appeal_resolved/rank_changed")
+    title = Column(String(200), nullable=False, comment="通知标题")
+    content = Column(Text, nullable=False, comment="通知内容")
+    related_appeal_id = Column(Integer, ForeignKey("appeals.id"), nullable=True, comment="关联申诉ID")
+    is_read = Column(Boolean, default=False, comment="是否已读")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    appeal = relationship("Appeal")
