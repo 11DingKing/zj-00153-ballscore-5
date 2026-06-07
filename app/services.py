@@ -190,10 +190,11 @@ def flag_outlier_scores(db: Session, team_id: int) -> None:
 
 
 def _remove_highest_lowest(values: List[float]) -> List[float]:
-    if len(values) <= 2:
-        return values
+    if len(values) < 3:
+        return list(values)
     sorted_vals = sorted(values)
-    return sorted_vals[1:-1]
+    trimmed = sorted_vals[1:-1]
+    return trimmed if trimmed else list(values)
 
 
 def calculate_team_final_score(db: Session, team_id: int) -> Optional[models.FinalScore]:
@@ -391,8 +392,8 @@ def get_category_ranking(db: Session, category_id: int) -> List[schemas.RankItem
                 rank=fs.rank,
                 team_name=team.name,
                 delegation_name=team.delegation.name if team.delegation else "",
-                total_score=fs.total_score,
-                artistic_score=fs.artistic_score,
+                total_score=round(fs.total_score, 4),
+                artistic_score=round(fs.artistic_score, 4),
             ))
 
     results.sort(key=lambda x: x.rank)

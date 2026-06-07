@@ -76,6 +76,8 @@ def update_score(
     record = db.query(models.ScoreRecord).filter(models.ScoreRecord.id == score_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="打分记录不存在")
+    if services.check_conflict_of_interest(db, record.judge_id, record.team_id):
+        raise HTTPException(status_code=403, detail="评委不能修改自己所在代表队的组合打分")
     if services.check_score_locked(db, record.team_id):
         raise HTTPException(status_code=400, detail="成绩已锁定，无法修改")
 
