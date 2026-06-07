@@ -159,7 +159,7 @@ class TestScoreCalculation:
 class TestOutlierDetection:
     def test_detect_outliers(self):
         scores = [8.0, 8.2, 8.1, 7.9, 3.0]
-        outliers = services.detect_outliers(scores)
+        outliers = services.detect_outliers(scores, max_score=10.0)
         assert len(outliers) > 0
         assert 4 in outliers
 

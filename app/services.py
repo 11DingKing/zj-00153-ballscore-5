@@ -165,18 +165,19 @@ def create_score_records_batch(
     return created
 
 
-def detect_outliers(scores: List[float]) -> List[int]:
-    if len(scores) < 3:
+def detect_outliers(scores: List[float], max_score: float) -> List[int]:
+    if len(scores) < 3 or max_score <= 0:
         return []
-    mean = statistics.mean(scores)
-    if len(scores) >= 3:
-        std = statistics.stdev(scores)
+    normalized = [s / max_score for s in scores]
+    mean = statistics.mean(normalized)
+    if len(normalized) >= 3:
+        std = statistics.stdev(normalized)
     else:
         std = 0
     if std == 0:
         return []
     outliers = []
-    for i, s in enumerate(scores):
+    for i, s in enumerate(normalized):
         z = abs(s - mean) / std
         if z > 1.5:
             outliers.append(i)
@@ -193,13 +194,14 @@ def flag_outlier_scores(db: Session, team_id: int) -> None:
         if not records:
             continue
         scores = [r.score for r in records]
-        outlier_indices = detect_outliers(scores)
+        outlier_indices = detect_outliers(scores, dim.max_score)
         for idx, r in enumerate(records):
+            if r.reviewed:
+                continue
             if idx in outlier_indices:
                 r.is_flagged = True
             else:
-                if not r.reviewed:
-                    r.is_flagged = False
+                r.is_flagged = False
     db.commit()
 
 
